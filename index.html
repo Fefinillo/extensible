@@ -29,7 +29,7 @@
 const P = new URLSearchParams(location.hash.slice(1));
 const ajuste = (k, d) => P.has(k) && P.get(k) !== "" ? P.get(k) : d;
 const CFG = {
-  clave: ajuste("clave", ""), puerto: ajuste("puerto", "4455"),
+  clave: ajuste("clave", ""), puerto: ajuste("puerto", "4455"), escena: ajuste("escena", "Durmiendo"),
   lista: ajuste("lista", "PLCGLHURkw2V0"), idioma: ajuste("idioma", "es"), subtitulos: ajuste("subtitulos", "0") === "1", vol: Number(ajuste("vol", 60)), aleatorio: ajuste("aleatorio", "0") === "1",
   cmd: ajuste("cmd", "!video").toLowerCase(), quien: ajuste("quien", "subs"),
   max: Number(ajuste("max", 5)), min: Number(ajuste("min", 30)), solo: ajuste("solo", "0") === "1",
@@ -65,13 +65,21 @@ function conectarOBS() {
   obs.onmessage = async e => {
     const m = JSON.parse(e.data);
     if (m.op === 0) {
-      const d = { rpcVersion: 1, eventSubscriptions: 0 };
+      const d = { rpcVersion: 1, eventSubscriptions: 4 };   // 4 = eventos de escenas
       if (m.d.authentication) {
         if (!CFG.clave) { info("obs", mal("falta la contraseña (#clave=...)")); return; }
         d.authentication = await sha((await sha(CFG.clave + m.d.authentication.salt)) + m.d.authentication.challenge);
       }
       obs.send(JSON.stringify({ op: 1, d }));
-    } else if (m.op === 2) { info("obs", ok("conectado")); mandarViendo(); }
+    } else if (m.op === 2) {
+      info("obs", ok("conectado")); mandarViendo();
+      obs.send(JSON.stringify({ op: 6, d: { requestType: "GetCurrentProgramScene", requestId: "escena" } }));
+    } else if (m.op === 7 && m.d.requestId === "escena") {
+      const r = m.d.responseData || {};
+      cambioEscena(r.currentProgramSceneName || r.sceneName);
+    } else if (m.op === 5 && m.d.eventType === "CurrentProgramSceneChanged") {
+      cambioEscena(m.d.eventData.sceneName);
+    }
   };
   obs.onclose = e => { info("obs", mal(e.code === 4009 ? "contraseña incorrecta" : "sin conexión")); setTimeout(conectarOBS, 4000); };
   obs.onerror = () => {};
@@ -80,6 +88,17 @@ function orden(accion, extra) {
   if (!obs || obs.readyState !== 1) return;
   obs.send(JSON.stringify({ op: 6, d: { requestType: "BroadcastCustomEvent", requestId: String(++id),
     requestData: { eventData: { fefi: "extensible", accion, ...extra } } } }));
+}
+
+/* ---------- Solo suena en la escena de dormir ----------
+   Fuera de "Durmiendo" el vídeo se pausa (y los pedidos esperan en la cola); al volver sigue donde iba.
+   Si no hay conexión con OBS, no se pausa nunca. */
+let enEscena = null;
+function cambioEscena(nombre) {
+  if (!nombre) return;
+  enEscena = nombre.trim().toLowerCase() === CFG.escena.trim().toLowerCase();
+  if (!yt || !yt.pauseVideo) return;
+  try { enEscena ? yt.playVideo() : yt.pauseVideo(); } catch (e) {}
 }
 
 /* ---------- YouTube ---------- */
@@ -101,9 +120,10 @@ window.onYouTubeIframeAPIReady = () => {
                   // OBS va en inglés: sin esto YouTube traduce los títulos y pone subtítulos/doblaje en inglés
                   hl: CFG.idioma, cc_lang_pref: CFG.idioma, cc_load_policy: CFG.subtitulos ? 1 : 0 },
     events: {
-      onReady: e => { e.target.setVolume(CFG.vol); e.target.unMute(); e.target.setLoop(true); if (CFG.aleatorio) e.target.setShuffle(true); e.target.playVideo(); },
+      onReady: e => { e.target.setVolume(CFG.vol); e.target.unMute(); e.target.setLoop(true); if (CFG.aleatorio) e.target.setShuffle(true); enEscena === false ? e.target.pauseVideo() : e.target.playVideo(); },
       onStateChange: e => {
         if (e.data === YT.PlayerState.PLAYING) {
+          if (enEscena === false) { e.target.pauseVideo(); return; }   // p. ej. un vídeo nuevo que arranca solo fuera de la escena
           quitarSubtitulos();
           if (pedidoActual) pedidoActual.empezado = true;
           if (pedidoActual && !pedidoActual.comprobado) {
