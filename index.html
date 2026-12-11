@@ -30,7 +30,7 @@ const P = new URLSearchParams(location.hash.slice(1));
 const ajuste = (k, d) => P.has(k) && P.get(k) !== "" ? P.get(k) : d;
 const CFG = {
   clave: ajuste("clave", ""), puerto: ajuste("puerto", "4455"),
-  lista: ajuste("lista", "PLCGLHURkw2V0"), vol: Number(ajuste("vol", 60)), aleatorio: ajuste("aleatorio", "0") === "1",
+  lista: ajuste("lista", "PLCGLHURkw2V0"), idioma: ajuste("idioma", "es"), subtitulos: ajuste("subtitulos", "0") === "1", vol: Number(ajuste("vol", 60)), aleatorio: ajuste("aleatorio", "0") === "1",
   cmd: ajuste("cmd", "!video").toLowerCase(), quien: ajuste("quien", "subs"),
   max: Number(ajuste("max", 5)), min: Number(ajuste("min", 30)), solo: ajuste("solo", "0") === "1",
   canales: ajuste("canales", "@Fefinillo,@FdeFefinillo").split(",").map(s => s.trim().toLowerCase().replace(/^@/, "").replace(/[\s_.-]/g, "")).filter(Boolean),
@@ -97,11 +97,14 @@ function mandarViendo() {
 window.onYouTubeIframeAPIReady = () => {
   yt = new YT.Player("ytPlayer", {
     width: "100%", height: "100%",
-    playerVars: { listType: "playlist", list: CFG.lista, autoplay: 1, controls: 0, rel: 0, modestbranding: 1, iv_load_policy: 3, playsinline: 1, origin: location.origin },
+    playerVars: { listType: "playlist", list: CFG.lista, autoplay: 1, controls: 0, rel: 0, modestbranding: 1, iv_load_policy: 3, playsinline: 1, origin: location.origin,
+                  // OBS va en inglés: sin esto YouTube traduce los títulos y pone subtítulos/doblaje en inglés
+                  hl: CFG.idioma, cc_lang_pref: CFG.idioma, cc_load_policy: CFG.subtitulos ? 1 : 0 },
     events: {
       onReady: e => { e.target.setVolume(CFG.vol); e.target.unMute(); e.target.setLoop(true); if (CFG.aleatorio) e.target.setShuffle(true); e.target.playVideo(); },
       onStateChange: e => {
         if (e.data === YT.PlayerState.PLAYING) {
+          quitarSubtitulos();
           if (pedidoActual) pedidoActual.empezado = true;
           if (pedidoActual && !pedidoActual.comprobado) {
             pedidoActual.comprobado = true;
@@ -137,6 +140,11 @@ setInterval(() => {
 }, 400);
 // Cada 30 s vuelve a mandar lo que se ve (por si OBS o el widget se han recargado)
 setInterval(mandarViendo, 30000);
+
+function quitarSubtitulos() {
+  if (CFG.subtitulos || !yt) return;
+  try { yt.unloadModule("captions"); yt.unloadModule("cc"); yt.setOption("captions", "track", {}); } catch (e) {}
+}
 
 /* ---------- Pedidos del chat ---------- */
 const limpiar = t => String(t || "").toLowerCase().replace(/^@/, "").replace(/[\s_.-]/g, "");
