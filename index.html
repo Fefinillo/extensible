@@ -114,6 +114,7 @@ window.onYouTubeIframeAPIReady = () => {
           info_actual = { titulo: d.title || "", canal: d.author || "" };
           info("video", ok(info_actual.titulo || "sonando"));
           mandarViendo();
+          tituloOriginal(d.video_id);
         }
         // Solo cuenta como "acabado" si el pedido ya había empezado y lleva un rato (YouTube a veces manda
         // un ENDED del vídeo anterior justo al cambiar, y eso hacía que el pedido se saltara solo)
@@ -141,6 +142,25 @@ setInterval(() => {
 // Cada 30 s vuelve a mandar lo que se ve (por si OBS o el widget se han recargado)
 setInterval(mandarViendo, 30000);
 
+// YouTube traduce el título según el idioma del navegador de OBS (inglés). Lo pedimos en español a oEmbed,
+// que devuelve el título original del vídeo; si falla, se queda el del reproductor.
+const titulos = {};
+async function tituloOriginal(id) {
+  if (!id) return;
+  try {
+    if (!titulos[id]) {
+      const r = await fetch("https://www.youtube.com/oembed?format=json&url=" + encodeURIComponent("https://www.youtube.com/watch?v=" + id),
+        { headers: { "Accept-Language": CFG.idioma + "-ES," + CFG.idioma + ";q=0.9" } });
+      if (!r.ok) return;
+      const j = await r.json();
+      titulos[id] = { titulo: j.title || "", canal: j.author_name || "" };
+    }
+    const d = (yt.getVideoData() || {});
+    if (d.video_id !== id) return;                 // ya ha cambiado de vídeo
+    info_actual = { titulo: titulos[id].titulo || info_actual.titulo, canal: titulos[id].canal || info_actual.canal };
+    mandarViendo();
+  } catch (e) {}
+}
 function quitarSubtitulos() {
   if (CFG.subtitulos || !yt) return;
   try { yt.unloadModule("captions"); yt.unloadModule("cc"); yt.setOption("captions", "track", {}); } catch (e) {}
