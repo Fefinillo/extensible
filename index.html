@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Reproductor del Extensible</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #ytPlayer, #ytPlayer iframe { position: fixed; inset: 0; width: 100vw; height: 100vh; border: 0; }
+  #info { position: fixed; left: 12px; bottom: 12px; padding: 8px 12px; background: rgba(28,6,20,.92); border: 1px solid #C8962E;
+          color: #fff; font: 700 16px/1.4 Montserrat, Arial, sans-serif; transition: opacity 1s; z-index: 2; white-space: pre; }
+  #info.fuera { opacity: 0; }
+  .ok { color: #7CFF8A; } .mal { color: #FF7A7A; }
+</style>
+</head>
+<body>
+<div id="ytPlayer"></div>
+<div id="info"></div>
+<script>
+/* REPRODUCTOR DEL EXTENSIBLE · Fefinillo
+   - Pone la lista de YouTube en bucle.
+   - Lee el chat de Twitch y de Kick: "!video enlace" -> a la cola; suena al acabar el vídeo actual.
+   - Manda a OBS (WebSocket) qué se está viendo, para la franja "ESTÁS VIENDO" de la escena de dormir.
+   Ajustes en la dirección, después de # (no se envían a ningún servidor):
+     #clave=CONTRASEÑA_OBS&lista=ID_LISTA&vol=60&quien=subs&max=5&min=30&solo=0
+   quien: todos | subs | mods     solo=1: solo vídeos de tus canales (canales=@Fefinillo,@FdeFefinillo) */
+{
+const P = new URLSearchParams(location.hash.slice(1));
+const ajuste = (k, d) => P.has(k) && P.get(k) !== "" ? P.get(k) : d;
+const CFG = {
+  clave: ajuste("clave", ""), puerto: ajuste("puerto", "4455"),
+  lista: ajuste("lista", "PLCGLHURkw2V0"), vol: Number(ajuste("vol", 60)), aleatorio: ajuste("aleatorio", "0") === "1",
+  cmd: ajuste("cmd", "!video").toLowerCase(), quien: ajuste("quien", "subs"),
+  max: Number(ajuste("max", 5)), min: Number(ajuste("min", 30)), solo: ajuste("solo", "0") === "1",
+  canales: ajuste("canales", "@Fefinillo,@FdeFefinillo").split(",").map(s => s.trim().toLowerCase().replace(/^@/, "").replace(/[\s_.-]/g, "")).filter(Boolean),
+  twitch: ajuste("twitch", "fdefefinillo").toLowerCase(),
+  kickChat: ajuste("kick", "132641772"), kickCanal: ajuste("kickcanal", "fefinillo").toLowerCase(),
+  kickKey: ajuste("kickkey", "34bf7a0ff419a2a775b9"), kickCluster: ajuste("kickcluster", "us2"),
+};
+
+/* ---------- estado en pantalla (sale 15 s al cargar y cuando algo falla) ---------- */
+const est = { obs: "conectando…", twitch: "conectando…", kick: "conectando…", video: "cargando…" };
+let ocultar;
+function info(clave, valor) {
+  if (clave) est[clave] = valor;
+  const el = document.getElementById("info");
+  el.innerHTML = `REPRODUCTOR EXTENSIBLE\nOBS: ${est.obs}\nChat Twitch: ${est.twitch} · Kick: ${est.kick}\nVídeo: ${est.video}`;
+  el.classList.remove("fuera");
+  clearTimeout(ocultar);
+  if (!/mal/.test(el.innerHTML)) ocultar = setTimeout(() => el.classList.add("fuera"), 15000);
+}
+info();
+const ok = t => `<span class="ok">${t}</span>`, mal = t => `<span class="mal">${t}</span>`;
+
+/* ---------- OBS WebSocket ---------- */
+let obs = null, id = 0;
+const sha = async s => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))));
+function conectarOBS() {
+  try { obs = new WebSocket(`ws://127.0.0.1:${CFG.puerto}`); } catch (e) { return; }
+  obs.onmessage = async e => {
+    const m = JSON.parse(e.data);
+    if (m.op === 0) {
+      const d = { rpcVersion: 1, eventSubscriptions: 0 };
+      if (m.d.authentication) {
+        if (!CFG.clave) { info("obs", mal("falta la contraseña (#clave=...)")); return; }
+        d.authentication = await sha((await sha(CFG.clave + m.d.authentication.salt)) + m.d.authentication.challenge);
+      }
+      obs.send(JSON.stringify({ op: 1, d }));
+    } else if (m.op === 2) { info("obs", ok("conectado")); mandarViendo(); }
+  };
+  obs.onclose = e => { info("obs", mal(e.code === 4009 ? "contraseña incorrecta" : "sin conexión")); setTimeout(conectarOBS, 4000); };
+  obs.onerror = () => {};
+}
+function orden(accion, extra) {
+  if (!obs || obs.readyState !== 1) return;
+  obs.send(JSON.stringify({ op: 6, d: { requestType: "BroadcastCustomEvent", requestId: String(++id),
+    requestData: { eventData: { fefi: "extensible", accion, ...extra } } } }));
+}
+
+/* ---------- YouTube ---------- */
+let yt = null, info_actual = { titulo: "", canal: "" }, cola = [], pedidoActual = null, volverA = null, avisoId = 0, ultimoAviso = null;
+function mandarViendo() {
+  orden("viendo", {
+    titulo: info_actual.titulo, canal: info_actual.canal,
+    pedido: pedidoActual ? pedidoActual.quien : "", cola: cola.length,
+    pide: `Pide un vídeo: ${CFG.cmd} + enlace${CFG.quien === "subs" ? " (subs, VIP y mods)" : CFG.quien === "mods" ? " (mods)" : ""}`,
+    aviso: ultimoAviso,
+  });
+}
+window.onYouTubeIframeAPIReady = () => {
+  yt = new YT.Player("ytPlayer", {
+    width: "100%", height: "100%",
+    playerVars: { listType: "playlist", list: CFG.lista, autoplay: 1, controls: 0, rel: 0, modestbranding: 1, iv_load_policy: 3, playsinline: 1, origin: location.origin },
+    events: {
+      onReady: e => { e.target.setVolume(CFG.vol); e.target.unMute(); e.target.setLoop(true); if (CFG.aleatorio) e.target.setShuffle(true); e.target.playVideo(); },
+      onStateChange: e => {
+        if (e.data === YT.PlayerState.PLAYING) {
+          if (pedidoActual && !pedidoActual.comprobado) {
+            pedidoActual.comprobado = true;
+            if (!pedidoValido()) return saltarPedido();
+          }
+          const d = e.target.getVideoData() || {};
+          info_actual = { titulo: d.title || "", canal: d.author || "" };
+          info("video", ok(info_actual.titulo || "sonando"));
+          mandarViendo();
+        }
+        if (e.data === YT.PlayerState.ENDED && pedidoActual) cola.length ? ponerPedido() : volverALista();
+      },
+      onError: e => {
+        info("video", mal(`error ${e.data} de YouTube, paso al siguiente`));
+        setTimeout(() => { try { pedidoActual ? saltarPedido() : yt.nextVideo(); } catch (err) {} }, 1500);
+      },
+    },
+  });
+};
+const s = document.createElement("script"); s.src = "https://www.youtube.com/iframe_api"; document.head.appendChild(s);
+
+// Cuando está a punto de acabar un vídeo de la lista y hay pedidos, entra el primero de la cola
+setInterval(() => {
+  if (!yt || !yt.getDuration || pedidoActual || !cola.length) return;
+  const d = yt.getDuration(), c = yt.getCurrentTime();
+  if (d > 0 && d - c < 1.2) ponerPedido();
+}, 400);
+// Cada 30 s vuelve a mandar lo que se ve (por si OBS o el widget se han recargado)
+setInterval(mandarViendo, 30000);
+
+/* ---------- Pedidos del chat ---------- */
+const limpiar = t => String(t || "").toLowerCase().replace(/^@/, "").replace(/[\s_.-]/g, "");
+function idDeEnlace(txt) { const m = String(txt).match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/); return m && m[1]; }
+function puedePedir(r) {
+  if (CFG.quien === "mods") return r.canal || r.mod;
+  if (CFG.quien === "subs") return r.canal || r.mod || r.sub || r.vip;
+  return true;
+}
+function pedirVideo(texto, quien, rol, plat) {
+  if (!yt) return;
+  texto = String(texto || "").trim();
+  const t = texto.toLowerCase();
+  if (!(t === CFG.cmd || t.startsWith(CFG.cmd + " "))) return;
+  const arg = texto.slice(CFG.cmd.length).trim(), esMod = rol.canal || rol.mod;
+  if (esMod && /^(saltar|skip|siguiente)$/i.test(arg)) return saltarPedido();
+  if (esMod && /^(borrar|vaciar)$/i.test(arg)) { cola = []; return mandarViendo(); }
+  if (!puedePedir(rol)) return;
+  const vid = idDeEnlace(arg);
+  if (!vid || cola.length >= CFG.max) return;
+  const clave = limpiar(quien);
+  if (!esMod && cola.some(p => p.clave === clave)) return;
+  if (cola.some(p => p.id === vid) || (pedidoActual && pedidoActual.id === vid)) return;
+  cola.push({ id: vid, quien: quien || "Alguien", clave, plat });
+  ultimoAviso = { id: ++avisoId + "-" + Date.now(), quien: quien || "Alguien", plat, puesto: cola.length };
+  mandarViendo();
+}
+function ponerPedido() {
+  const p = cola.shift();
+  if (!p) return volverALista();
+  if (!pedidoActual) { try { volverA = yt.getPlaylistIndex(); } catch (e) { volverA = 0; } }
+  pedidoActual = { ...p, comprobado: false };
+  yt.loadVideoById(p.id);
+  mandarViendo();
+}
+function volverALista() {
+  pedidoActual = null;
+  const idx = (volverA ?? -1) + 1; volverA = null;
+  try { yt.loadPlaylist({ list: CFG.lista, listType: "playlist", index: idx }); setTimeout(() => { try { yt.setLoop(true); } catch (e) {} }, 1500); } catch (e) {}
+  mandarViendo();
+}
+function saltarPedido() { if (pedidoActual) cola.length ? ponerPedido() : volverALista(); }
+function pedidoValido() {
+  const d = yt.getVideoData() || {}, dur = yt.getDuration() || 0;
+  if (CFG.min > 0 && dur > CFG.min * 60) return false;
+  if (!CFG.solo) return true;
+  const autor = limpiar(d.author);
+  return CFG.canales.some(c => autor === c || autor.includes(c));
+}
+
+/* ---------- Chat de Twitch (lectura anónima) ---------- */
+function conectarTwitch(intento = 0) {
+  const ws = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
+  ws.onopen = () => {
+    ws.send("CAP REQ :twitch.tv/tags"); ws.send("PASS SCHMOOPIIE");
+    ws.send(`NICK justinfan${Math.floor(Math.random() * 80000 + 1000)}`); ws.send(`JOIN #${CFG.twitch}`);
+  };
+  ws.onmessage = e => {
+    for (const linea of String(e.data).split("\r\n")) {
+      if (!linea) continue;
+      if (linea.startsWith("PING")) { ws.send("PONG :tmi.twitch.tv"); continue; }
+      if (/ 366 /.test(linea)) { intento = 0; info("twitch", ok("conectado")); continue; }
+      const m = linea.match(/^@(\S+) :([^!]+)!\S+ PRIVMSG #\S+ :(.*)$/);
+      if (!m) continue;
+      const tags = Object.fromEntries(m[1].split(";").map(x => { const i = x.indexOf("="); return [x.slice(0, i), x.slice(i + 1)]; }));
+      const badges = tags.badges || "";
+      const tiene = b => badges.split(",").some(x => x.startsWith(b + "/"));
+      pedirVideo(m[3], tags["display-name"] || m[2], {
+        canal: tiene("broadcaster"), mod: tiene("moderator") || tags.mod === "1",
+        sub: tiene("subscriber") || tiene("founder") || tags.subscriber === "1", vip: tiene("vip"),
+      }, "twitch");
+    }
+  };
+  ws.onclose = () => { info("twitch", mal("sin conexión, reintentando")); setTimeout(() => conectarTwitch(intento + 1), Math.min(30000, 2000 * 2 ** intento)); };
+}
+
+/* ---------- Chat de Kick ---------- */
+function conectarKick(intento = 0) {
+  const ws = new WebSocket(`wss://ws-${CFG.kickCluster}.pusher.com/app/${CFG.kickKey}?protocol=7&client=js&version=8.4.0&flash=false`);
+  let ping;
+  ws.onopen = () => {
+    for (const c of [`chatrooms.${CFG.kickChat}.v2`, `chatroom_${CFG.kickChat}`])
+      ws.send(JSON.stringify({ event: "pusher:subscribe", data: { auth: "", channel: c } }));
+    ping = setInterval(() => ws.readyState === 1 && ws.send(JSON.stringify({ event: "pusher:ping", data: {} })), 60000);
+  };
+  ws.onmessage = e => {
+    try {
+      const msg = JSON.parse(e.data);
+      if (msg.event === "pusher_internal:subscription_succeeded") { intento = 0; info("kick", ok("conectado")); return; }
+      if (msg.event !== "App\\Events\\ChatMessageEvent") return;
+      const data = typeof msg.data === "string" ? JSON.parse(msg.data) : msg.data;
+      const ins = (data?.sender?.identity?.badges || []).map(b => b.type);
+      const esCanal = ins.includes("broadcaster") || String(data?.sender?.slug || "").toLowerCase() === CFG.kickCanal;
+      pedirVideo(data?.content, data?.sender?.username || "", {
+        canal: esCanal, mod: ins.includes("moderator"),
+        sub: ins.includes("subscriber") || ins.includes("og") || ins.includes("founder"), vip: ins.includes("vip"),
+      }, "kick");
+    } catch (err) {}
+  };
+  ws.onclose = () => { clearInterval(ping); info("kick", mal("sin conexión, reintentando")); setTimeout(() => conectarKick(intento + 1), Math.min(30000, 2000 * 2 ** intento)); };
+}
+
+conectarOBS(); conectarTwitch(); conectarKick();
+// Para probar desde la consola: window.probar("!video https://youtu.be/XXXXXXXXXXX", "Nombre")
+window.probar = (t, q = "Prueba") => pedirVideo(t, q, { canal: true }, "twitch");
+}
+</script>
+</body>
+</html>
