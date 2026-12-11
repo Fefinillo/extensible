@@ -41,14 +41,18 @@ const CFG = {
 
 /* ---------- estado en pantalla (sale 15 s al cargar y cuando algo falla) ---------- */
 const est = { obs: "conectando…", twitch: "conectando…", kick: "conectando…", video: "cargando…" };
-let ocultar;
+// Sale los primeros 15 s tras cargar la fuente. Después solo vuelve a salir si algo falla.
+let ocultar, arranque = true;
+setTimeout(() => { arranque = false; }, 15000);
 function info(clave, valor) {
   if (clave) est[clave] = valor;
   const el = document.getElementById("info");
   el.innerHTML = `REPRODUCTOR EXTENSIBLE\nOBS: ${est.obs}\nChat Twitch: ${est.twitch} · Kick: ${est.kick}\nVídeo: ${est.video}`;
+  const hayFallo = /class="mal"/.test(el.innerHTML);
+  if (!arranque && !hayFallo) { if (!el.classList.contains("fuera") && !ocultar) el.classList.add("fuera"); return; }
   el.classList.remove("fuera");
-  clearTimeout(ocultar);
-  if (!/mal/.test(el.innerHTML)) ocultar = setTimeout(() => el.classList.add("fuera"), 15000);
+  clearTimeout(ocultar); ocultar = null;
+  if (!hayFallo) ocultar = setTimeout(() => { el.classList.add("fuera"); ocultar = null; }, arranque ? 15000 : 8000);
 }
 info();
 const ok = t => `<span class="ok">${t}</span>`, mal = t => `<span class="mal">${t}</span>`;
@@ -84,9 +88,9 @@ function mandarViendo() {
   orden("viendo", {
     titulo: info_actual.titulo, canal: info_actual.canal,
     pedido: pedidoActual ? pedidoActual.quien : "", cola: cola.length,
-    pide: CFG.quien === "subs" ? `Para pedir un vídeo, suscríbete en Twitch o Kick y envía ${CFG.cmd} + enlace del vídeo que prefieras`
+    pide: CFG.quien === "subs" ? `¿Quieres elegir vídeo? Suscríbete en Twitch o Kick y escribe ${CFG.cmd} + enlace`
         : CFG.quien === "mods" ? `Los mods pueden poner un vídeo con ${CFG.cmd} + enlace`
-        : `Para pedir un vídeo, envía ${CFG.cmd} + enlace del vídeo que prefieras`,
+        : `¿Quieres elegir vídeo? Escribe ${CFG.cmd} + enlace`,
     aviso: ultimoAviso,
   });
 }
@@ -98,20 +102,27 @@ window.onYouTubeIframeAPIReady = () => {
       onReady: e => { e.target.setVolume(CFG.vol); e.target.unMute(); e.target.setLoop(true); if (CFG.aleatorio) e.target.setShuffle(true); e.target.playVideo(); },
       onStateChange: e => {
         if (e.data === YT.PlayerState.PLAYING) {
+          if (pedidoActual) pedidoActual.empezado = true;
           if (pedidoActual && !pedidoActual.comprobado) {
             pedidoActual.comprobado = true;
-            if (!pedidoValido()) return saltarPedido();
+            if (!pedidoValido()) { info("video", mal("pedido descartado: dura más de lo permitido o no es de tus canales")); return saltarPedido(true); }
           }
           const d = e.target.getVideoData() || {};
           info_actual = { titulo: d.title || "", canal: d.author || "" };
           info("video", ok(info_actual.titulo || "sonando"));
           mandarViendo();
         }
-        if (e.data === YT.PlayerState.ENDED && pedidoActual) cola.length ? ponerPedido() : volverALista();
+        // Solo cuenta como "acabado" si el pedido ya había empezado y lleva un rato (YouTube a veces manda
+        // un ENDED del vídeo anterior justo al cambiar, y eso hacía que el pedido se saltara solo)
+        if (e.data === YT.PlayerState.ENDED && pedidoActual) {
+          if (!pedidoActual.empezado || Date.now() - pedidoActual.desde < 4000) return;
+          cola.length ? ponerPedido() : volverALista();
+        }
       },
       onError: e => {
-        info("video", mal(`error ${e.data} de YouTube, paso al siguiente`));
-        setTimeout(() => { try { pedidoActual ? saltarPedido() : yt.nextVideo(); } catch (err) {} }, 1500);
+        // 101/150: el dueño no deja verlo fuera de YouTube; 100: no existe o es privado
+        info("video", mal(`YouTube no deja poner ese vídeo (error ${e.data}), paso al siguiente`));
+        setTimeout(() => { try { pedidoActual ? saltarPedido(true) : yt.nextVideo(); } catch (err) {} }, 1500);
       },
     },
   });
@@ -135,8 +146,15 @@ function puedePedir(r) {
   if (CFG.quien === "subs") return r.canal || r.mod || r.sub || r.vip;
   return true;
 }
-function pedirVideo(texto, quien, rol, plat) {
-  if (!yt) return;
+const vistos = new Set();
+function repetido(id) {
+  if (!id) return false;
+  if (vistos.has(id)) return true;
+  vistos.add(id); if (vistos.size > 500) vistos.delete(vistos.values().next().value);
+  return false;
+}
+function pedirVideo(texto, quien, rol, plat, idMensaje) {
+  if (!yt || repetido(idMensaje)) return;
   texto = String(texto || "").trim();
   const t = texto.toLowerCase();
   if (!(t === CFG.cmd || t.startsWith(CFG.cmd + " "))) return;
@@ -157,7 +175,7 @@ function ponerPedido() {
   const p = cola.shift();
   if (!p) return volverALista();
   if (!pedidoActual) { try { volverA = yt.getPlaylistIndex(); } catch (e) { volverA = 0; } }
-  pedidoActual = { ...p, comprobado: false };
+  pedidoActual = { ...p, comprobado: false, empezado: false, desde: Date.now() };
   yt.loadVideoById(p.id);
   mandarViendo();
 }
@@ -168,7 +186,11 @@ function volverALista() {
   mandarViendo();
 }
 // Saltar: si hay pedidos, entra el siguiente; si suena un pedido y no hay más, vuelve a la lista; si no, siguiente de la lista
-function saltarPedido() {
+let ultimoSalto = 0;
+function saltarPedido(forzar) {
+  // El mismo "saltar" puede llegar dos veces (Kick lo manda por dos canales): uno cada 4 s como mucho
+  if (!forzar && Date.now() - ultimoSalto < 4000) return;
+  ultimoSalto = Date.now();
   if (cola.length) return ponerPedido();
   if (pedidoActual) return volverALista();
   try { yt.nextVideo(); } catch (e) {}
@@ -201,7 +223,7 @@ function conectarTwitch(intento = 0) {
       pedirVideo(m[3], tags["display-name"] || m[2], {
         canal: tiene("broadcaster"), mod: tiene("moderator") || tags.mod === "1",
         sub: tiene("subscriber") || tiene("founder") || tags.subscriber === "1", vip: tiene("vip"),
-      }, "twitch");
+      }, "twitch", tags.id && "t" + tags.id);
     }
   };
   ws.onclose = () => { info("twitch", mal("sin conexión, reintentando")); setTimeout(() => conectarTwitch(intento + 1), Math.min(30000, 2000 * 2 ** intento)); };
@@ -227,7 +249,7 @@ function conectarKick(intento = 0) {
       pedirVideo(data?.content, data?.sender?.username || "", {
         canal: esCanal, mod: ins.includes("moderator"),
         sub: ins.includes("subscriber") || ins.includes("og") || ins.includes("founder"), vip: ins.includes("vip"),
-      }, "kick");
+      }, "kick", data?.id && "k" + data.id);
     } catch (err) {}
   };
   ws.onclose = () => { clearInterval(ping); info("kick", mal("sin conexión, reintentando")); setTimeout(() => conectarKick(intento + 1), Math.min(30000, 2000 * 2 ** intento)); };
