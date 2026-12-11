@@ -84,7 +84,9 @@ function mandarViendo() {
   orden("viendo", {
     titulo: info_actual.titulo, canal: info_actual.canal,
     pedido: pedidoActual ? pedidoActual.quien : "", cola: cola.length,
-    pide: `Pide un vídeo: ${CFG.cmd} + enlace${CFG.quien === "subs" ? " (subs, VIP y mods)" : CFG.quien === "mods" ? " (mods)" : ""}`,
+    pide: CFG.quien === "subs" ? `Para pedir un vídeo, suscríbete en Twitch o Kick y envía ${CFG.cmd} + enlace del vídeo que prefieras`
+        : CFG.quien === "mods" ? `Los mods pueden poner un vídeo con ${CFG.cmd} + enlace`
+        : `Para pedir un vídeo, envía ${CFG.cmd} + enlace del vídeo que prefieras`,
     aviso: ultimoAviso,
   });
 }
@@ -165,7 +167,12 @@ function volverALista() {
   try { yt.loadPlaylist({ list: CFG.lista, listType: "playlist", index: idx }); setTimeout(() => { try { yt.setLoop(true); } catch (e) {} }, 1500); } catch (e) {}
   mandarViendo();
 }
-function saltarPedido() { if (pedidoActual) cola.length ? ponerPedido() : volverALista(); }
+// Saltar: si hay pedidos, entra el siguiente; si suena un pedido y no hay más, vuelve a la lista; si no, siguiente de la lista
+function saltarPedido() {
+  if (cola.length) return ponerPedido();
+  if (pedidoActual) return volverALista();
+  try { yt.nextVideo(); } catch (e) {}
+}
 function pedidoValido() {
   const d = yt.getVideoData() || {}, dur = yt.getDuration() || 0;
   if (CFG.min > 0 && dur > CFG.min * 60) return false;
